@@ -16,6 +16,7 @@ const FEATURE_ID = "resource-tracker";
 const JOURNAL_NAME = "dhteie Resource Audit Log";
 const CORRELATION_WINDOWS_MS = {
     dualityRoll: 45_000,
+    adversaryRoll: 45_000,
     default: 4_000,
 };
 
@@ -39,6 +40,9 @@ const recentChatByActor = new Map();
 
 /** @type {Map<string, object>} Recent chat messages keyed by target actor UUID (for attacks hitting another actor) */
 const recentChatByTarget = new Map();
+
+/** @type {object | null} Most recent dualityRoll entry (for correlating global Fear gains) */
+let lastDualityRoll = null;
 
 /**
  * Register native Foundry world settings for this feature during `init`.
@@ -224,9 +228,10 @@ function attachHooks() {
             const { title: htmlTitle, label } = extractActionLabels(msg.content);
             let title = htmlTitle || msg.system?.title?.trim() || "";
 
+            const sourceActorDoc = fromUuidSync(actorUuid);
             // Resolve item name from the actor if the chat message didn't provide a title
             if (!title && source.item) {
-                const actor = fromUuidSync(actorUuid);
+                const actor = sourceActorDoc;
                 title = actor?.items?.get(source.item)?.name ?? "";
             }
 
@@ -235,21 +240,27 @@ function attachHooks() {
                 ts,
                 userId,
                 userName: game.users.get(userId)?.name ?? "Unknown",
+                actorName: sourceActorDoc?.name ?? msg.speaker?.alias ?? "",
                 itemId: source.item ?? "",
                 actionId: source.action ?? "",
                 title,
                 label,
                 msgType: msg.type ?? "",
             };
+            if (entry.msgType === "dualityRoll") {
+                lastDualityRoll = entry;
+            }
 
             // If this is a damage-summary systemMessage with no rich source of its own,
             // inherit attribution from the attacker's recent dualityRoll.
             const prev = recentChatByActor.get(actorUuid);
             const hasRichSource = Boolean(source.item || source.action || title || label);
+            const isRollMessage = (t) => t === "dualityRoll" || t === "adversaryRoll";
+
             if (
                 !hasRichSource &&
-                prev?.msgType === "dualityRoll" &&
-                ts - prev.ts <= CORRELATION_WINDOWS_MS.dualityRoll
+                isRollMessage(prev?.msgType) &&
+                ts - prev.ts <= (CORRELATION_WINDOWS_MS[prev.msgType] ?? CORRELATION_WINDOWS_MS.default)
             ) {
                 entry = { ...prev, ts };
             } else {
@@ -317,7 +328,9 @@ function attachHooks() {
                     nextVal,
                     actor,
                     userId: correlated?.userId ?? userId,
-                    userName: correlated?.userName ?? game.users.get(userId)?.name ?? "Unknown",
+                    userName: game.users.get(userId)?.name ?? "Unknown",
+                    sourceUser: correlated?.userName ?? "",
+                    sourceActor: correlated?.actorName ?? "",
                     sourceItem: correlated?.itemId ?? "",
                     sourceAction: correlated?.actionId ?? "",
                     sourceLabel: formatSourceLabel(correlated),
@@ -361,10 +374,12 @@ function attachHooks() {
                     nextVal,
                     actor,
                     userId: correlated?.userId ?? userId,
-                    userName: correlated?.userName ?? game.users.get(userId)?.name ?? "Unknown",
-                    sourceItem: correlated?.itemId || item.id,
+                    userName: game.users.get(userId)?.name ?? "Unknown",
+                    sourceUser: correlated?.userName ?? "",
+                    sourceActor: correlated?.actorName ?? "",
+                    sourceItem: correlated?.itemId ?? "",
                     sourceAction: correlated?.actionId ?? "",
-                    sourceLabel: formatSourceLabel(correlated) || item.name,
+                    sourceLabel: formatSourceLabel(correlated),
                 });
             }
         });
@@ -388,17 +403,28 @@ function attachHooks() {
 
             if (typeof prevVal !== "number" || nextVal === prevVal) return;
 
+            const ts = Date.now();
+            const isGain = nextVal > prevVal;
+            const correlated =
+                isGain &&
+                    lastDualityRoll &&
+                    Math.abs(ts - lastDualityRoll.ts) <= 5000
+                    ? lastDualityRoll
+                    : null;
+
             emitResourceEntry({
-                ts: Date.now(),
+                ts,
                 resource: res,
                 prevVal,
                 nextVal,
                 actor: null,
                 userId,
                 userName: game.users.get(userId)?.name ?? "Unknown",
-                sourceItem: "",
-                sourceAction: "",
-                sourceLabel: "",
+                sourceUser: correlated?.userName ?? "",
+                sourceActor: correlated?.actorName ?? "",
+                sourceItem: correlated?.itemId ?? "",
+                sourceAction: correlated?.actionId ?? "",
+                sourceLabel: formatSourceLabel(correlated),
             });
         });
     });
@@ -445,8 +471,10 @@ function attachHooks() {
                 nextVal,
                 actor,
                 userId: correlated?.userId ?? userId,
-                userName: correlated?.userName ?? game.users.get(userId)?.name ?? "Unknown",
-                sourceItem: correlated?.itemId || (parent?.documentName === "Item" ? parent.id : effect.id),
+                userName: game.users.get(userId)?.name ?? "Unknown",
+                sourceUser: correlated?.userName ?? "",
+                sourceActor: correlated?.actorName ?? "",
+                sourceItem: correlated?.itemId ?? "",
                 sourceAction: correlated?.actionId ?? "",
                 sourceLabel: formatSourceLabel(correlated) || effect.name,
             });
@@ -518,6 +546,8 @@ function emitResourceEntry({
     actor,
     userId,
     userName,
+    sourceUser,
+    sourceActor,
     sourceItem,
     sourceAction,
     sourceLabel,
@@ -525,8 +555,18 @@ function emitResourceEntry({
     const delta = nextVal - prevVal;
     const deltaStr = delta > 0 ? `+${delta}` : `${delta}`;
     const subject = actor ? `${actor.name}: ` : "";
-    const sourcePart = sourceLabel ? ` | ${sourceLabel}` : "";
-    const text = `${subject}${resource.label} ${prevVal} → ${nextVal} (${deltaStr}) [by ${userName}${sourcePart}]`;
+
+    let originPart = "";
+    if (sourceActor || sourceUser) {
+        const who =
+            sourceActor && sourceUser
+                ? `${sourceActor} (${sourceUser})`
+                : sourceActor || sourceUser;
+        originPart = ` | ${who}`;
+    }
+
+    const sourcePart = sourceLabel ? ` — ${sourceLabel}` : "";
+    const text = `${subject}${resource.label} ${prevVal} → ${nextVal} (${deltaStr}) [by ${userName}${originPart}${sourcePart}]`;
 
     logDebug(FEATURE_ID, text);
 

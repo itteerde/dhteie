@@ -145,7 +145,7 @@ npm run packs:unpack:gm
 Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pushing a version tag compiles the packs, builds `dhteie.zip`, and uploads both `dhteie.zip` and `module.json` to the GitHub Release.
 
 1. Update `"version"` in `module.json` and `package.json`, then commit the change.
-2. Create and push the matching tag:
+2. Create and push the matching tag (adjusted for versions):
    ```bash
    git tag v0.0.1
    git push origin v0.0.1
