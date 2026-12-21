@@ -1,0 +1,75 @@
+_id: dhteieLogView001
+name: "dhteie: Resource Log Viewer"
+type: script
+img: icons/sundries/documents/document-official-capital.webp
+scope: global
+command: |-
+  (() => {
+    const controlled = canvas.tokens?.controlled ?? [];
+    if (!controlled.length) {
+      ui.notifications.warn("dhteie: Select at least one token on the canvas first.");
+      return;
+    }
+
+    const actorUuids = new Set(controlled.map((t) => t.actor?.uuid).filter(Boolean));
+    if (!actorUuids.size) {
+      ui.notifications.warn("dhteie: Selected token(s) have no associated actor.");
+      return;
+    }
+
+    const configuredId = game.settings.get("dhteie", "auditJournalId")?.trim();
+    const journal =
+      (configuredId ? game.journal.get(configuredId) : null) ??
+      game.journal.find((j) => j.getFlag("dhteie", "isAuditLog") === true);
+
+    if (!journal) {
+      ui.notifications.warn("dhteie: No Resource Audit Log journal found yet.");
+      return;
+    }
+
+    const entries = [];
+    const parser = new DOMParser();
+
+    for (const page of journal.pages) {
+      if (page.type !== "text" || !page.text?.content) continue;
+      const doc = parser.parseFromString(page.text.content, "text/html");
+      for (const el of doc.querySelectorAll(".dhteie-log-entry[data-actor-uuid]")) {
+        const uuid = el.getAttribute("data-actor-uuid");
+        if (!actorUuids.has(uuid)) continue;
+        entries.push({
+          date: page.name,
+          ts: Number(el.getAttribute("data-ts")) || 0,
+          resource: el.getAttribute("data-resource") || "",
+          html: el.innerHTML,
+        });
+      }
+    }
+
+    entries.sort((a, b) => b.ts - a.ts);
+
+    const names = [...new Set(controlled.map((t) => t.actor?.name).filter(Boolean))].join(", ");
+    const body = entries.length
+      ? `<div style="max-height: 420px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;">${entries
+          .map(
+            (e) =>
+              `<div style="padding: 4px 6px; border-bottom: 1px solid var(--color-border-light-tertiary); font-size: 0.9em;"><span style="opacity: 0.65; margin-right: 6px;">[${foundry.utils.escapeHTML(e.date)}]</span>${e.html}</div>`
+          )
+          .join("")}</div>`
+      : `<p style="opacity: 0.75;">No logged resource changes found for <strong>${foundry.utils.escapeHTML(names)}</strong>.</p>`;
+
+    new foundry.applications.api.DialogV2({
+      window: {
+        title: `Resource Log: ${names}`,
+        resizable: true,
+      },
+      position: { width: 580 },
+      content: body,
+      buttons: [
+        {
+          action: "close",
+          label: "Close",
+          default: true,
+        },
+      ],
+    }).render({ force: true });
+  })();
