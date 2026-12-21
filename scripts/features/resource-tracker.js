@@ -14,7 +14,10 @@ import { TRACKED_RESOURCES } from "../config.js";
 
 const FEATURE_ID = "resource-tracker";
 const JOURNAL_NAME = "dhteie Resource Audit Log";
-const CORRELATION_WINDOW_MS = 2500;
+const CORRELATION_WINDOWS_MS = {
+    dualityRoll: 45_000,
+    default: 4_000,
+};
 
 /** @type {Array<{ key: string, label: string, scope: string, dataPath: string }>} */
 let verifiedActorResources = [];
@@ -30,9 +33,12 @@ const pendingSnapshots = new Map();
 
 /**
  * Recent chat messages keyed by actor UUID (for correlating feature/action triggers).
- * @type {Map<string, { ts: number, userId: string, userName: string, itemId: string, actionId: string, title: string, label: string }>}
+ * @type {Map<string, { ts: number, userId: string, userName: string, itemId: string, actionId: string, title: string, label: string, msgType: string }>}
  */
 const recentChatByActor = new Map();
+
+/** @type {Map<string, object>} Recent chat messages keyed by target actor UUID (for attacks hitting another actor) */
+const recentChatByTarget = new Map();
 
 /**
  * Register native Foundry world settings for this feature during `init`.
@@ -40,7 +46,7 @@ const recentChatByActor = new Map();
 export function initResourceTracker() {
     game.settings.register(MODULE_ID, "enableResourceTracker", {
         name: "Enable Resource Change Tracker",
-        hint: "Log changes to tracked resources (Hope, Stress, Armor, Focus, Fear).",
+        hint: "Log changes to tracked resources (Hope, Stress, HP, Armor, Focus, Fear).",
         scope: "world",
         config: true,
         type: Boolean,
@@ -80,13 +86,13 @@ export function initResourceTracker() {
     });
 
     for (const res of TRACKED_RESOURCES) {
-        game.settings.register(MODULE_ID, `track_${res.key}`, {
-            name: `Track ${res.label}`,
-            hint: `Log changes to ${res.label} (${res.dataPath}).`,
+        game.settings.register(MODULE_ID, res.settingKey ?? `track_${res.key}`, {
+            name: res.settingName ?? `Track ${res.label}`,
+            hint: res.settingHint ?? `Log changes to ${res.label} (${res.dataPath}).`,
             scope: "world",
             config: true,
             type: Boolean,
-            default: true,
+            default: res.default ?? true,
         });
     }
 }
@@ -204,19 +210,77 @@ function attachHooks() {
     Hooks.on("createChatMessage", (msg, _options, userId) => {
         guardFeature(FEATURE_ID, "createChatMessage", () => {
             if (!isActiveGM()) return;
-            const source = msg.system?.source;
-            if (!source?.actor) return;
 
-            const { title, label } = extractActionLabels(msg.content);
-            recentChatByActor.set(source.actor, {
-                ts: msg.timestamp ?? Date.now(),
+            const source = msg.system?.source ?? {};
+            const speakerActorId = msg.speaker?.actor;
+            const actorUuid =
+                source.actor ||
+                (speakerActorId ? game.actors.get(speakerActorId)?.uuid : "") ||
+                "";
+
+            if (!actorUuid) return;
+
+            const ts = msg.timestamp ?? Date.now();
+            const { title: htmlTitle, label } = extractActionLabels(msg.content);
+            let title = htmlTitle || msg.system?.title?.trim() || "";
+
+            // Resolve item name from the actor if the chat message didn't provide a title
+            if (!title && source.item) {
+                const actor = fromUuidSync(actorUuid);
+                title = actor?.items?.get(source.item)?.name ?? "";
+            }
+
+            // Build the entry for this message
+            let entry = {
+                ts,
                 userId,
                 userName: game.users.get(userId)?.name ?? "Unknown",
                 itemId: source.item ?? "",
                 actionId: source.action ?? "",
                 title,
                 label,
-            });
+                msgType: msg.type ?? "",
+            };
+
+            // If this is a damage-summary systemMessage with no rich source of its own,
+            // inherit attribution from the attacker's recent dualityRoll.
+            const prev = recentChatByActor.get(actorUuid);
+            const hasRichSource = Boolean(source.item || source.action || title || label);
+            if (
+                !hasRichSource &&
+                prev?.msgType === "dualityRoll" &&
+                ts - prev.ts <= CORRELATION_WINDOWS_MS.dualityRoll
+            ) {
+                entry = { ...prev, ts };
+            } else {
+                recentChatByActor.set(actorUuid, entry);
+            }
+
+            // 1. Index by msg.system.targets (when players DID target cleanly on the roll)
+            const targets = Array.isArray(msg.system?.targets) ? msg.system.targets : [];
+            for (const t of targets) {
+                const targetActorUuid =
+                    t?.actorUuid ||
+                    (typeof t?.actorId === "string" && t.actorId.startsWith("Actor.") ? t.actorId : "") ||
+                    (t?.actorId ? game.actors.get(t.actorId)?.uuid : "") ||
+                    (t?.id ? canvas.tokens?.get(t.id)?.actor?.uuid : "") ||
+                    "";
+                if (targetActorUuid) {
+                    recentChatByTarget.set(targetActorUuid, entry);
+                }
+            }
+
+            // 2. Index by data-token inside damage-summary HTML (handles GM switching targets/selected!)
+            if (msg.content?.includes("data-token=")) {
+                const doc = new DOMParser().parseFromString(msg.content, "text/html");
+                for (const el of doc.querySelectorAll("[data-token]")) {
+                    const tokenId = el.getAttribute("data-token");
+                    const tokenActorUuid = tokenId ? canvas.tokens?.get(tokenId)?.actor?.uuid : "";
+                    if (tokenActorUuid) {
+                        recentChatByTarget.set(tokenActorUuid, entry);
+                    }
+                }
+            }
         });
     });
 
@@ -408,17 +472,26 @@ function extractActionLabels(html) {
 }
 
 /**
- * Find a recent chat message for this actor within CORRELATION_WINDOW_MS.
+ * Find a recent chat message for this actor (as attacker OR as target)
+ * using a type-aware correlation window.
  * @param {string} actorUuid
  * @param {number} ts
  */
 function findCorrelatedChat(actorUuid, ts) {
-    const entry = recentChatByActor.get(actorUuid);
-    if (!entry) return null;
-    if (Math.abs(ts - entry.ts) <= CORRELATION_WINDOW_MS) {
-        return entry;
+    const candidates = [
+        recentChatByActor.get(actorUuid),
+        recentChatByTarget.get(actorUuid),
+    ].filter(Boolean);
+
+    let best = null;
+    for (const entry of candidates) {
+        const windowMs =
+            CORRELATION_WINDOWS_MS[entry.msgType] ?? CORRELATION_WINDOWS_MS.default;
+        if (Math.abs(ts - entry.ts) <= windowMs) {
+            if (!best || entry.ts > best.ts) best = entry;
+        }
     }
-    return null;
+    return best;
 }
 
 /**

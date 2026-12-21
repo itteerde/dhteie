@@ -23,12 +23,27 @@ export const TRACKED_RESOURCES = [
         label: "Hope",
         scope: "actor",
         dataPath: "system.resources.hope.value",
+        settingName: "Track Hope Changes",
+        settingHint: "Log changes to character Hope in the Audit Log.",
+        default: true,
     },
     {
         key: "stress",
         label: "Stress",
         scope: "actor",
         dataPath: "system.resources.stress.value",
+        settingName: "Track Stress Changes",
+        settingHint: "Log changes to character Stress (marked Stress) in the Audit Log.",
+        default: true,
+    },
+    {
+        key: "hitPoints",
+        label: "HP",
+        scope: "actor",
+        dataPath: "system.resources.hitPoints.value",
+        settingName: "Track HP Changes",
+        settingHint: "Log changes to character Hit Points (marked HP) in the Audit Log.",
+        default: true,
     },
     {
         key: "armor",
@@ -36,6 +51,9 @@ export const TRACKED_RESOURCES = [
         scope: "item",
         itemType: "armor",
         dataPath: "system.armor.current",
+        settingName: "Track Armor Changes",
+        settingHint: "Log changes to character Armor slots (including ActiveEffect-based armor like Bare Bones) in the Audit Log.",
+        default: true,
     },
     {
         key: "focus",
@@ -43,12 +61,18 @@ export const TRACKED_RESOURCES = [
         scope: "actor",
         dataPath: "system.resources.focus.value",
         optional: true, // Only present on certain classes/subclasses (e.g., Brawler)
+        settingName: "Track Focus Changes",
+        settingHint: "Log changes to character Focus (for classes/subclasses that use it, e.g., Brawler) in the Audit Log.",
+        default: true,
     },
     {
         key: "fear",
         label: "Fear",
         scope: "global",
         dataPath: "daggerheart.ResourcesFear",
+        settingName: "Track Fear Changes",
+        settingHint: "Log changes to the global GM Fear pool in the Audit Log.",
+        default: true,
     },
 ];
 
