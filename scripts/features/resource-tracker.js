@@ -156,7 +156,50 @@ export function checkResourceTracker() {
     return { ok: true };
 }
 
+/** @type {Map<string, number>} Last known values keyed by `${scope}:${docId}:${resourceKey}` */
+const lastKnownValues = new Map();
+
+function seedInitialValues() {
+    // Seed character actor resources
+    for (const actor of game.actors ?? []) {
+        if (actor.type !== "character") continue;
+        for (const res of verifiedActorResources) {
+            const val = foundry.utils.getProperty(actor, res.dataPath);
+            if (typeof val === "number") {
+                lastKnownValues.set(`actor:${actor.id}:${res.key}`, val);
+            }
+        }
+        for (const item of actor.items ?? []) {
+            for (const res of itemResources) {
+                if (item.type !== res.itemType) continue;
+                const val = foundry.utils.getProperty(item, res.dataPath);
+                if (typeof val === "number") {
+                    lastKnownValues.set(`item:${item.id}:${res.key}`, val);
+                }
+            }
+            for (const effect of item.effects ?? []) {
+                const armorChange = effect.system?.changes?.find((c) => c.type === "armor");
+                if (armorChange && typeof armorChange.value?.current === "number") {
+                    lastKnownValues.set(`effect:${effect.id}:armor`, armorChange.value.current);
+                }
+            }
+        }
+    }
+
+    // Seed global settings (Fear)
+    for (const res of verifiedGlobalResources) {
+        const val = Number(game.settings.get(res.dataPath.split(".")[0], res.dataPath.split(".").slice(1).join(".")));
+        if (!Number.isNaN(val)) {
+            lastKnownValues.set(`global:${res.dataPath}:${res.key}`, val);
+        }
+    }
+}
+
 function attachHooks() {
+    if (isActiveGM()) {
+        seedInitialValues();
+    }
+
     // --- Correlate feature/action chat messages (for attribution & cause hints) ---
     Hooks.on("createChatMessage", (msg, _options, userId) => {
         guardFeature(FEATURE_ID, "createChatMessage", () => {
@@ -178,46 +221,30 @@ function attachHooks() {
     });
 
     // --- Actor-scoped resources (Hope, Stress, Focus) ---
-    Hooks.on("preUpdateActor", (actor, change, _options, _userId) => {
-        guardFeature(FEATURE_ID, "preUpdateActor", () => {
-            if (!isActiveGM()) return;
-            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
-            if (actor.type !== "character") return;
-
-            for (const res of verifiedActorResources) {
-                if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
-
-                const nextVal = foundry.utils.getProperty(change, res.dataPath);
-                if (nextVal === undefined) continue;
-
-                const prevVal = foundry.utils.getProperty(actor, res.dataPath);
-                if (typeof prevVal === "number") {
-                    pendingSnapshots.set(`actor:${actor.id}:${res.key}`, prevVal);
-                }
-            }
-        });
-    });
-
-    Hooks.on("updateActor", (actor, _change, options, userId) => {
+    Hooks.on("updateActor", (actor, change, options, userId) => {
         guardFeature(FEATURE_ID, "updateActor", () => {
             if (!isActiveGM()) return;
             if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
             if (actor.type !== "character") return;
 
+            const expanded = foundry.utils.expandObject(change);
             const ts = options?.modifiedTime ?? Date.now();
             const correlated = findCorrelatedChat(actor.uuid, ts);
 
             for (const res of verifiedActorResources) {
-                const snapKey = `actor:${actor.id}:${res.key}`;
-                if (!pendingSnapshots.has(snapKey)) continue;
-
-                const prevVal = pendingSnapshots.get(snapKey);
-                pendingSnapshots.delete(snapKey);
-
                 if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
 
+                const changedVal = foundry.utils.getProperty(expanded, res.dataPath);
+                if (changedVal === undefined) continue;
+
                 const nextVal = foundry.utils.getProperty(actor, res.dataPath);
-                if (typeof nextVal !== "number" || nextVal === prevVal) continue;
+                if (typeof nextVal !== "number") continue;
+
+                const cacheKey = `actor:${actor.id}:${res.key}`;
+                const prevVal = lastKnownValues.get(cacheKey);
+                lastKnownValues.set(cacheKey, nextVal);
+
+                if (typeof prevVal !== "number" || nextVal === prevVal) continue;
 
                 emitResourceEntry({
                     ts,
@@ -236,51 +263,32 @@ function attachHooks() {
     });
 
     // --- Item-scoped resources (Armor) ---
-    Hooks.on("preUpdateItem", (item, change, _options, _userId) => {
-        guardFeature(FEATURE_ID, "preUpdateItem", () => {
-            if (!isActiveGM()) return;
-            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
-            if (item.parent?.documentName !== "Actor" || item.parent.type !== "character") return;
-
-            const expanded = foundry.utils.expandObject(change);
-
-            for (const res of itemResources) {
-                if (item.type !== res.itemType) continue;
-                if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
-
-                const nextVal = foundry.utils.getProperty(expanded, res.dataPath);
-                if (nextVal === undefined) continue;
-
-                const prevVal = foundry.utils.getProperty(item, res.dataPath);
-                if (typeof prevVal === "number") {
-                    pendingSnapshots.set(`item:${item.id}:${res.key}`, prevVal);
-                }
-            }
-        });
-    });
-
-    Hooks.on("updateItem", (item, _change, options, userId) => {
+    Hooks.on("updateItem", (item, change, options, userId) => {
         guardFeature(FEATURE_ID, "updateItem", () => {
             if (!isActiveGM()) return;
             if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
             const actor = item.parent;
             if (actor?.documentName !== "Actor" || actor.type !== "character") return;
 
+            const expanded = foundry.utils.expandObject(change);
             const ts = options?.modifiedTime ?? Date.now();
             const correlated = findCorrelatedChat(actor.uuid, ts);
 
             for (const res of itemResources) {
                 if (item.type !== res.itemType) continue;
-                const snapKey = `item:${item.id}:${res.key}`;
-                if (!pendingSnapshots.has(snapKey)) continue;
-
-                const prevVal = pendingSnapshots.get(snapKey);
-                pendingSnapshots.delete(snapKey);
-
                 if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
 
+                const changedVal = foundry.utils.getProperty(expanded, res.dataPath);
+                if (changedVal === undefined) continue;
+
                 const nextVal = foundry.utils.getProperty(item, res.dataPath);
-                if (typeof nextVal !== "number" || nextVal === prevVal) continue;
+                if (typeof nextVal !== "number") continue;
+
+                const cacheKey = `item:${item.id}:${res.key}`;
+                const prevVal = lastKnownValues.get(cacheKey);
+                lastKnownValues.set(cacheKey, nextVal);
+
+                if (typeof prevVal !== "number" || nextVal === prevVal) continue;
 
                 emitResourceEntry({
                     ts,
@@ -299,39 +307,22 @@ function attachHooks() {
     });
 
     // --- Global resources (Fear) ---
-    Hooks.on("preUpdateSetting", (setting, _change, _options, _userId) => {
-        guardFeature(FEATURE_ID, "preUpdateSetting", () => {
-            if (!isActiveGM()) return;
-            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
-
-            const res = verifiedGlobalResources.find((r) => r.dataPath === setting.key);
-            if (!res || !game.settings.get(MODULE_ID, `track_${res.key}`)) return;
-
-            const prevVal = Number(setting.value);
-            if (!Number.isNaN(prevVal)) {
-                pendingSnapshots.set(`global:${setting.key}:${res.key}`, prevVal);
-            }
-        });
-    });
-
     Hooks.on("updateSetting", (setting, _value, _options, userId) => {
         guardFeature(FEATURE_ID, "updateSetting", () => {
             if (!isActiveGM()) return;
             if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
 
             const res = verifiedGlobalResources.find((r) => r.dataPath === setting.key);
-            if (!res) return;
-
-            const snapKey = `global:${setting.key}:${res.key}`;
-            if (!pendingSnapshots.has(snapKey)) return;
-
-            const prevVal = pendingSnapshots.get(snapKey);
-            pendingSnapshots.delete(snapKey);
-
-            if (!game.settings.get(MODULE_ID, `track_${res.key}`)) return;
+            if (!res || !game.settings.get(MODULE_ID, `track_${res.key}`)) return;
 
             const nextVal = Number(setting.value);
-            if (Number.isNaN(nextVal) || nextVal === prevVal) return;
+            if (Number.isNaN(nextVal)) return;
+
+            const cacheKey = `global:${setting.key}:${res.key}`;
+            const prevVal = lastKnownValues.get(cacheKey);
+            lastKnownValues.set(cacheKey, nextVal);
+
+            if (typeof prevVal !== "number" || nextVal === prevVal) return;
 
             emitResourceEntry({
                 ts: Date.now(),
@@ -344,6 +335,56 @@ function attachHooks() {
                 sourceItem: "",
                 sourceAction: "",
                 sourceLabel: "",
+            });
+        });
+    });
+
+    // --- ActiveEffect-scoped Armor (e.g., Bare Bones domain card) ---
+    Hooks.on("updateActiveEffect", (effect, change, options, userId) => {
+        guardFeature(FEATURE_ID, "updateActiveEffect", () => {
+            if (!isActiveGM()) return;
+            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
+            if (!game.settings.get(MODULE_ID, "track_armor")) return;
+
+            // Resolve owning character actor: either directly on Actor, or Actor -> Item -> ActiveEffect
+            const parent = effect.parent;
+            const actor =
+                parent?.documentName === "Actor"
+                    ? parent
+                    : parent?.documentName === "Item"
+                        ? parent.parent
+                        : null;
+
+            if (actor?.documentName !== "Actor" || actor.type !== "character") return;
+
+            const armorChange = change?.system?.changes?.find?.((c) => c.type === "armor");
+            if (!armorChange || typeof armorChange.value?.current !== "number") return;
+
+            const nextVal = armorChange.value.current;
+            const cacheKey = `effect:${effect.id}:armor`;
+            const prevVal = lastKnownValues.get(cacheKey);
+            lastKnownValues.set(cacheKey, nextVal);
+
+            if (typeof prevVal !== "number" || nextVal === prevVal) return;
+
+            const ts = options?.modifiedTime ?? Date.now();
+            const correlated = findCorrelatedChat(actor.uuid, ts);
+            const resource = itemResources.find((r) => r.key === "armor") ?? {
+                key: "armor",
+                label: "Armor",
+            };
+
+            emitResourceEntry({
+                ts,
+                resource,
+                prevVal,
+                nextVal,
+                actor,
+                userId: correlated?.userId ?? userId,
+                userName: correlated?.userName ?? game.users.get(userId)?.name ?? "Unknown",
+                sourceItem: correlated?.itemId || (parent?.documentName === "Item" ? parent.id : effect.id),
+                sourceAction: correlated?.actionId ?? "",
+                sourceLabel: formatSourceLabel(correlated) || effect.name,
             });
         });
     });
