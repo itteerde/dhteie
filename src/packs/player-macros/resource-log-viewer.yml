@@ -1,4 +1,5 @@
 _id: dhteieLogView001
+_key: '!macros!dhteieLogView001'
 name: "dhteie: Resource Log Viewer"
 type: script
 img: icons/sundries/documents/document-official-capital.webp
