@@ -1,0 +1,54 @@
+{
+  "id": "dhteie",
+  "title": "DH Extensions",
+  "description": "Lightweight table adjustments, resource change tracking, client-settings persistence, and curated macro compendiums for Daggerheart / Foundryborne.",
+  "version": "0.1.0",
+  "authors": [
+    {
+      "name": "Erik Itter"
+    }
+  ],
+  "compatibility": {
+    "minimum": "14",
+    "verified": "14"
+  },
+  "relationships": {
+    "systems": [
+      {
+        "id": "daggerheart",
+        "type": "system",
+        "compatibility": {}
+      }
+    ]
+  },
+  "esmodules": [
+    "scripts/main.js"
+  ],
+  "packs": [
+    {
+      "name": "player-macros",
+      "label": "dhteie — Player Macros",
+      "path": "packs/player-macros",
+      "type": "Macro",
+      "system": "daggerheart",
+      "ownership": {
+        "PLAYER": "OBSERVER",
+        "ASSISTANT": "OWNER"
+      }
+    },
+    {
+      "name": "gm-macros",
+      "label": "dhteie — GM Macros",
+      "path": "packs/gm-macros",
+      "type": "Macro",
+      "system": "daggerheart",
+      "ownership": {
+        "PLAYER": "NONE",
+        "ASSISTANT": "OWNER"
+      }
+    }
+  ],
+  "url": "https://github.com/itteerde/dhteie",
+  "manifest": "https://github.com/itteerde/dhteie/releases/latest/download/module.json",
+  "download": "https://github.com/itteerde/dhteie/releases/latest/download/dhteie.zip"
+}

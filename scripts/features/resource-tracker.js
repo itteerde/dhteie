@@ -1,0 +1,540 @@
+/**
+ * dhteie — Resource Change Tracker (Audit Log)
+ *
+ * Observes configured resource changes via Foundry hooks and logs:
+ *   who changed what, from -> to, delta, and correlated feature/action source.
+ *
+ * Only the single active GM client (game.users.activeGM) writes logs to prevent
+ * duplicate entries and player permission errors.
+ * Never mutates core or Foundryborne actor/system data.
+ */
+
+import { MODULE_ID, guardFeature, reportDegraded, logDebug } from "../guard.js";
+import { TRACKED_RESOURCES } from "../config.js";
+
+const FEATURE_ID = "resource-tracker";
+const JOURNAL_NAME = "dhteie Resource Audit Log";
+const CORRELATION_WINDOW_MS = 2500;
+
+/** @type {Array<{ key: string, label: string, scope: string, dataPath: string }>} */
+let verifiedActorResources = [];
+
+/** @type {Array<{ key: string, label: string, scope: string, itemType: string, dataPath: string }>} */
+let itemResources = [];
+
+/** @type {Array<{ key: string, label: string, scope: string, dataPath: string }>} */
+let verifiedGlobalResources = [];
+
+/** @type {Map<string, number>} Pre-update snapshots keyed by `${scope}:${docId}:${resourceKey}` */
+const pendingSnapshots = new Map();
+
+/**
+ * Recent chat messages keyed by actor UUID (for correlating feature/action triggers).
+ * @type {Map<string, { ts: number, userId: string, userName: string, itemId: string, actionId: string, title: string, label: string }>}
+ */
+const recentChatByActor = new Map();
+
+/**
+ * Register native Foundry world settings for this feature during `init`.
+ */
+export function initResourceTracker() {
+    game.settings.register(MODULE_ID, "enableResourceTracker", {
+        name: "Enable Resource Change Tracker",
+        hint: "Log changes to tracked resources (Hope, Stress, Armor, Focus, Fear).",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: true,
+    });
+
+    game.settings.register(MODULE_ID, "enableJournalLog", {
+        name: "Log to Audit Journal",
+        hint: "Persist resource changes to the module-owned JournalEntry (readable by players as Observer).",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: true,
+    });
+
+    game.settings.register(MODULE_ID, "auditJournalId", {
+        name: "Audit Log Journal ID (Optional)",
+        hint: "Leave blank to auto-create/use 'dhteie Resource Audit Log'. Paste an existing JournalEntry ID to log into it instead.",
+        scope: "world",
+        config: true,
+        type: String,
+        default: "",
+    });
+
+    game.settings.register(MODULE_ID, "chatLogMode", {
+        name: "Chat Log Output",
+        hint: "Optionally mirror resource changes to chat in addition to the Journal.",
+        scope: "world",
+        config: true,
+        type: String,
+        choices: {
+            "off": "Off (Journal only)",
+            "gm": "GM Whisper (Chat)",
+            "public": "Public (Chat)",
+        },
+        default: "off",
+    });
+
+    for (const res of TRACKED_RESOURCES) {
+        game.settings.register(MODULE_ID, `track_${res.key}`, {
+            name: `Track ${res.label}`,
+            hint: `Log changes to ${res.label} (${res.dataPath}).`,
+            scope: "world",
+            config: true,
+            type: Boolean,
+            default: true,
+        });
+    }
+}
+
+/**
+ * Verify configured resource paths exist on the running Foundryborne system
+ * before attaching hooks.
+ */
+export function checkResourceTracker() {
+    const actorResources = TRACKED_RESOURCES.filter((r) => r.scope === "actor");
+    itemResources = TRACKED_RESOURCES.filter((r) => r.scope === "item");
+    const globalResources = TRACKED_RESOURCES.filter((r) => r.scope === "global");
+
+    const missing = [];
+
+    // 1. Verify actor-scoped paths against a sample character actor
+    const sampleActor = game.actors?.find((a) => a.type === "character");
+    if (!sampleActor) {
+        logDebug(FEATURE_ID, "No character actor found for startup check; enabling actor resources lazily.");
+        verifiedActorResources = actorResources;
+    } else {
+        verifiedActorResources = [];
+        for (const res of actorResources) {
+            if (res.optional) {
+                verifiedActorResources.push(res);
+                continue;
+            }
+            if (foundry.utils.getProperty(sampleActor, res.dataPath) === undefined) {
+                missing.push(`${res.label} (${res.dataPath})`);
+            } else {
+                verifiedActorResources.push(res);
+            }
+        }
+    }
+
+    // 2. Verify global setting keys
+    verifiedGlobalResources = [];
+    for (const res of globalResources) {
+        if (game.settings.settings.has(res.dataPath)) {
+            verifiedGlobalResources.push(res);
+        } else {
+            missing.push(`${res.label} (${res.dataPath})`);
+        }
+    }
+
+    if (
+        verifiedActorResources.length === 0 &&
+        itemResources.length === 0 &&
+        verifiedGlobalResources.length === 0
+    ) {
+        reportDegraded(
+            FEATURE_ID,
+            "None of the configured resource paths matched the current system data model.",
+            `Missing paths: ${missing.join(", ")}`,
+            "disabled"
+        );
+        return { ok: false };
+    }
+
+    if (missing.length > 0) {
+        console.warn(
+            `[${MODULE_ID} | ${FEATURE_ID}] Skipping unverified resource path(s): ${missing.join(", ")}`
+        );
+    }
+
+    attachHooks();
+    return { ok: true };
+}
+
+function attachHooks() {
+    // --- Correlate feature/action chat messages (for attribution & cause hints) ---
+    Hooks.on("createChatMessage", (msg, _options, userId) => {
+        guardFeature(FEATURE_ID, "createChatMessage", () => {
+            if (!isActiveGM()) return;
+            const source = msg.system?.source;
+            if (!source?.actor) return;
+
+            const { title, label } = extractActionLabels(msg.content);
+            recentChatByActor.set(source.actor, {
+                ts: msg.timestamp ?? Date.now(),
+                userId,
+                userName: game.users.get(userId)?.name ?? "Unknown",
+                itemId: source.item ?? "",
+                actionId: source.action ?? "",
+                title,
+                label,
+            });
+        });
+    });
+
+    // --- Actor-scoped resources (Hope, Stress, Focus) ---
+    Hooks.on("preUpdateActor", (actor, change, _options, _userId) => {
+        guardFeature(FEATURE_ID, "preUpdateActor", () => {
+            if (!isActiveGM()) return;
+            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
+            if (actor.type !== "character") return;
+
+            for (const res of verifiedActorResources) {
+                if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
+
+                const nextVal = foundry.utils.getProperty(change, res.dataPath);
+                if (nextVal === undefined) continue;
+
+                const prevVal = foundry.utils.getProperty(actor, res.dataPath);
+                if (typeof prevVal === "number") {
+                    pendingSnapshots.set(`actor:${actor.id}:${res.key}`, prevVal);
+                }
+            }
+        });
+    });
+
+    Hooks.on("updateActor", (actor, _change, options, userId) => {
+        guardFeature(FEATURE_ID, "updateActor", () => {
+            if (!isActiveGM()) return;
+            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
+            if (actor.type !== "character") return;
+
+            const ts = options?.modifiedTime ?? Date.now();
+            const correlated = findCorrelatedChat(actor.uuid, ts);
+
+            for (const res of verifiedActorResources) {
+                const snapKey = `actor:${actor.id}:${res.key}`;
+                if (!pendingSnapshots.has(snapKey)) continue;
+
+                const prevVal = pendingSnapshots.get(snapKey);
+                pendingSnapshots.delete(snapKey);
+
+                if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
+
+                const nextVal = foundry.utils.getProperty(actor, res.dataPath);
+                if (typeof nextVal !== "number" || nextVal === prevVal) continue;
+
+                emitResourceEntry({
+                    ts,
+                    resource: res,
+                    prevVal,
+                    nextVal,
+                    actor,
+                    userId: correlated?.userId ?? userId,
+                    userName: correlated?.userName ?? game.users.get(userId)?.name ?? "Unknown",
+                    sourceItem: correlated?.itemId ?? "",
+                    sourceAction: correlated?.actionId ?? "",
+                    sourceLabel: formatSourceLabel(correlated),
+                });
+            }
+        });
+    });
+
+    // --- Item-scoped resources (Armor) ---
+    Hooks.on("preUpdateItem", (item, change, _options, _userId) => {
+        guardFeature(FEATURE_ID, "preUpdateItem", () => {
+            if (!isActiveGM()) return;
+            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
+            if (item.parent?.documentName !== "Actor" || item.parent.type !== "character") return;
+
+            const expanded = foundry.utils.expandObject(change);
+
+            for (const res of itemResources) {
+                if (item.type !== res.itemType) continue;
+                if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
+
+                const nextVal = foundry.utils.getProperty(expanded, res.dataPath);
+                if (nextVal === undefined) continue;
+
+                const prevVal = foundry.utils.getProperty(item, res.dataPath);
+                if (typeof prevVal === "number") {
+                    pendingSnapshots.set(`item:${item.id}:${res.key}`, prevVal);
+                }
+            }
+        });
+    });
+
+    Hooks.on("updateItem", (item, _change, options, userId) => {
+        guardFeature(FEATURE_ID, "updateItem", () => {
+            if (!isActiveGM()) return;
+            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
+            const actor = item.parent;
+            if (actor?.documentName !== "Actor" || actor.type !== "character") return;
+
+            const ts = options?.modifiedTime ?? Date.now();
+            const correlated = findCorrelatedChat(actor.uuid, ts);
+
+            for (const res of itemResources) {
+                if (item.type !== res.itemType) continue;
+                const snapKey = `item:${item.id}:${res.key}`;
+                if (!pendingSnapshots.has(snapKey)) continue;
+
+                const prevVal = pendingSnapshots.get(snapKey);
+                pendingSnapshots.delete(snapKey);
+
+                if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
+
+                const nextVal = foundry.utils.getProperty(item, res.dataPath);
+                if (typeof nextVal !== "number" || nextVal === prevVal) continue;
+
+                emitResourceEntry({
+                    ts,
+                    resource: res,
+                    prevVal,
+                    nextVal,
+                    actor,
+                    userId: correlated?.userId ?? userId,
+                    userName: correlated?.userName ?? game.users.get(userId)?.name ?? "Unknown",
+                    sourceItem: correlated?.itemId || item.id,
+                    sourceAction: correlated?.actionId ?? "",
+                    sourceLabel: formatSourceLabel(correlated) || item.name,
+                });
+            }
+        });
+    });
+
+    // --- Global resources (Fear) ---
+    Hooks.on("preUpdateSetting", (setting, _change, _options, _userId) => {
+        guardFeature(FEATURE_ID, "preUpdateSetting", () => {
+            if (!isActiveGM()) return;
+            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
+
+            const res = verifiedGlobalResources.find((r) => r.dataPath === setting.key);
+            if (!res || !game.settings.get(MODULE_ID, `track_${res.key}`)) return;
+
+            const prevVal = Number(setting.value);
+            if (!Number.isNaN(prevVal)) {
+                pendingSnapshots.set(`global:${setting.key}:${res.key}`, prevVal);
+            }
+        });
+    });
+
+    Hooks.on("updateSetting", (setting, _value, _options, userId) => {
+        guardFeature(FEATURE_ID, "updateSetting", () => {
+            if (!isActiveGM()) return;
+            if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
+
+            const res = verifiedGlobalResources.find((r) => r.dataPath === setting.key);
+            if (!res) return;
+
+            const snapKey = `global:${setting.key}:${res.key}`;
+            if (!pendingSnapshots.has(snapKey)) return;
+
+            const prevVal = pendingSnapshots.get(snapKey);
+            pendingSnapshots.delete(snapKey);
+
+            if (!game.settings.get(MODULE_ID, `track_${res.key}`)) return;
+
+            const nextVal = Number(setting.value);
+            if (Number.isNaN(nextVal) || nextVal === prevVal) return;
+
+            emitResourceEntry({
+                ts: Date.now(),
+                resource: res,
+                prevVal,
+                nextVal,
+                actor: null,
+                userId,
+                userName: game.users.get(userId)?.name ?? "Unknown",
+                sourceItem: "",
+                sourceAction: "",
+                sourceLabel: "",
+            });
+        });
+    });
+}
+
+/**
+ * Parse title and action label from a Foundryborne action chat message HTML.
+ * @param {string} html
+ * @returns {{ title: string, label: string }}
+ */
+function extractActionLabels(html) {
+    if (!html) return { title: "", label: "" };
+    try {
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const title = doc.querySelector(".action-header .title")?.textContent?.trim() ?? "";
+        const label = doc.querySelector(".action-header .label")?.textContent?.trim() ?? "";
+        return { title, label };
+    } catch {
+        return { title: "", label: "" };
+    }
+}
+
+/**
+ * Find a recent chat message for this actor within CORRELATION_WINDOW_MS.
+ * @param {string} actorUuid
+ * @param {number} ts
+ */
+function findCorrelatedChat(actorUuid, ts) {
+    const entry = recentChatByActor.get(actorUuid);
+    if (!entry) return null;
+    if (Math.abs(ts - entry.ts) <= CORRELATION_WINDOW_MS) {
+        return entry;
+    }
+    return null;
+}
+
+/**
+ * Format the correlated source label for human-readable output.
+ * @param {{ title: string, label: string } | null} correlated
+ * @returns {string}
+ */
+function formatSourceLabel(correlated) {
+    if (!correlated) return "";
+    if (correlated.title && correlated.label) {
+        return `${correlated.title} — ${correlated.label}`;
+    }
+    return correlated.title || correlated.label || "";
+}
+
+/**
+ * Format text + data attributes and dispatch to Journal / Chat.
+ */
+function emitResourceEntry({
+    ts,
+    resource,
+    prevVal,
+    nextVal,
+    actor,
+    userId,
+    userName,
+    sourceItem,
+    sourceAction,
+    sourceLabel,
+}) {
+    const delta = nextVal - prevVal;
+    const deltaStr = delta > 0 ? `+${delta}` : `${delta}`;
+    const subject = actor ? `${actor.name}: ` : "";
+    const sourcePart = sourceLabel ? ` | ${sourceLabel}` : "";
+    const text = `${subject}${resource.label} ${prevVal} → ${nextVal} (${deltaStr}) [by ${userName}${sourcePart}]`;
+
+    logDebug(FEATURE_ID, text);
+
+    const meta = {
+        ts,
+        actorUuid: actor?.uuid ?? "",
+        actorId: actor?.id ?? "",
+        resource: resource.key,
+        prev: prevVal,
+        next: nextVal,
+        delta,
+        userId: userId ?? "",
+        sourceItem: sourceItem ?? "",
+        sourceAction: sourceAction ?? "",
+    };
+
+    writeAuditEntry(text, meta).catch((err) => {
+        console.error(`[${MODULE_ID} | ${FEATURE_ID}] Failed to write audit entry.`, err);
+    });
+}
+
+/**
+ * True only for the single primary active GM client.
+ * @returns {boolean}
+ */
+function isActiveGM() {
+    return Boolean(game.user?.isGM && game.user === game.users?.activeGM);
+}
+
+/**
+ * Write the audit entry to the Journal (if enabled) and/or Chat (if enabled).
+ * @param {string} text
+ * @param {Record<string, string | number>} meta
+ */
+async function writeAuditEntry(text, meta) {
+    const useJournal = game.settings.get(MODULE_ID, "enableJournalLog");
+    const chatMode = game.settings.get(MODULE_ID, "chatLogMode");
+
+    if (useJournal) {
+        await appendToAuditJournal(text, meta);
+    }
+
+    if (chatMode === "public") {
+        await ChatMessage.create({ content: `<div class="dhteie-log">${foundry.utils.escapeHTML(text)}</div>` });
+    } else if (chatMode === "gm") {
+        const gmIds = ChatMessage.getWhisperRecipients("GM").map((u) => u.id);
+        await ChatMessage.create({
+            content: `<div class="dhteie-log">${foundry.utils.escapeHTML(text)}</div>`,
+            whisper: gmIds,
+        });
+    }
+}
+
+/**
+ * Find the configured JournalEntry (if set) or auto-create the default module journal
+ * with PLAYER: OBSERVER ownership.
+ * @returns {Promise<JournalEntry>}
+ */
+async function getOrCreateAuditJournal() {
+    const configuredId = game.settings.get(MODULE_ID, "auditJournalId")?.trim();
+    if (configuredId) {
+        const existing = game.journal.get(configuredId);
+        if (existing) return existing;
+
+        reportDegraded(
+            FEATURE_ID,
+            `Configured Audit Log Journal ID "${configuredId}" was not found. Falling back to the default module journal.`,
+            `Missing JournalEntry ID: ${configuredId}`
+        );
+    }
+
+    let journal = game.journal.find((j) => j.getFlag(MODULE_ID, "isAuditLog") === true);
+    if (!journal) {
+        journal = await JournalEntry.create({
+            name: JOURNAL_NAME,
+            ownership: {
+                default: CONST.DOCUMENT_OWNERSHIP_LEVELS.OBSERVER,
+            },
+            flags: {
+                [MODULE_ID]: { isAuditLog: true },
+            },
+        });
+    }
+
+    return journal;
+}
+
+/**
+ * Append a timestamped, data-tagged line to today's page in the audit journal.
+ * @param {string} text
+ * @param {Record<string, string | number>} meta
+ */
+async function appendToAuditJournal(text, meta) {
+    const journal = await getOrCreateAuditJournal();
+    const today = new Date(meta.ts).toISOString().slice(0, 10);
+    const timestamp = new Date(meta.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    const esc = foundry.utils.escapeHTML;
+    const attrs = [
+        `data-ts="${esc(String(meta.ts))}"`,
+        meta.actorUuid ? `data-actor-uuid="${esc(String(meta.actorUuid))}"` : "",
+        meta.actorId ? `data-actor-id="${esc(String(meta.actorId))}"` : "",
+        `data-resource="${esc(String(meta.resource))}"`,
+        `data-prev="${esc(String(meta.prev))}"`,
+        `data-next="${esc(String(meta.next))}"`,
+        `data-delta="${esc(String(meta.delta))}"`,
+        meta.userId ? `data-user-id="${esc(String(meta.userId))}"` : "",
+        meta.sourceItem ? `data-source-item="${esc(String(meta.sourceItem))}"` : "",
+        meta.sourceAction ? `data-source-action="${esc(String(meta.sourceAction))}"` : "",
+    ]
+        .filter(Boolean)
+        .join(" ");
+
+    const entryHtml = `<p class="dhteie-log-entry" ${attrs}><code>${timestamp}</code> ${esc(text)}</p>`;
+
+    const page = journal.pages.find((p) => p.name === today);
+    if (!page) {
+        await journal.createEmbeddedDocuments("JournalEntryPage", [
+            { name: today, type: "text", text: { content: entryHtml, format: 1 } },
+        ]);
+    } else {
+        const existing = page.text?.content ?? "";
+        await page.update({ "text.content": `${existing}\n${entryHtml}` });
+    }
+}

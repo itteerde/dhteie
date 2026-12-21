@@ -1,0 +1,17 @@
+{
+  "name": "dhteie",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Daggerheart Table Extensions (by) Itter, Erik — lightweight Foundry VTT v14+ module for Foundryborne.",
+  "scripts": {
+    "packs:pack:player": "fvtt package pack player-macros --type Macro --in src/packs/player-macros --out packs/player-macros",
+    "packs:pack:gm": "fvtt package pack gm-macros --type Macro --in src/packs/gm-macros --out packs/gm-macros",
+    "packs:pack": "npm run packs:pack:player && npm run packs:pack:gm",
+    "packs:unpack:player": "fvtt package unpack player-macros --in packs/player-macros --out src/packs/player-macros --yaml",
+    "packs:unpack:gm": "fvtt package unpack gm-macros --in packs/gm-macros --out src/packs/gm-macros --yaml",
+    "packs:unpack": "npm run packs:unpack:player && npm run packs:unpack:gm"
+  },
+  "devDependencies": {
+    "@foundryvtt/foundryvtt-cli": "^2.0.0"
+  }
+}
