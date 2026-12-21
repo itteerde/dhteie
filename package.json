@@ -4,11 +4,11 @@
   "private": true,
   "description": "Daggerheart Table Extensions (by) Itter, Erik — lightweight Foundry VTT v14+ module for Foundryborne.",
 "scripts": {
-  "packs:pack:player": "fvtt package pack --id dhteie --type Module -n player-macros --in src/packs/player-macros --out packs/player-macros --yaml",
-  "packs:pack:gm": "fvtt package pack --id dhteie --type Module -n gm-macros --in src/packs/gm-macros --out packs/gm-macros --yaml",
+  "packs:pack:player": "fvtt package pack --id dhteie --type Module -n player-macros --in src/packs/player-macros --out packs --yaml",
+  "packs:pack:gm": "fvtt package pack --id dhteie --type Module -n gm-macros --in src/packs/gm-macros --out packs --yaml",
   "packs:pack": "npm run packs:pack:player && npm run packs:pack:gm",
-  "packs:unpack:player": "fvtt package unpack --id dhteie --type Module -n player-macros --in packs/player-macros --out src/packs/player-macros --yaml",
-  "packs:unpack:gm": "fvtt package unpack --id dhteie --type Module -n gm-macros --in packs/gm-macros --out src/packs/gm-macros --yaml",
+  "packs:unpack:player": "fvtt package unpack --id dhteie --type Module -n player-macros --in packs --out src/packs/player-macros --yaml",
+  "packs:unpack:gm": "fvtt package unpack --id dhteie --type Module -n gm-macros --in packs --out src/packs/gm-macros --yaml",
   "packs:unpack": "npm run packs:unpack:player && npm run packs:unpack:gm"
 },
   "devDependencies": {
