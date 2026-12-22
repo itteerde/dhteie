@@ -3,7 +3,7 @@
  * Ensures module failures never block Foundry core, Foundryborne, or other features.
  */
 
-export const MODULE_ID = "dhteie";
+import { MODULE_ID } from "./config.js";
 
 /** @type {boolean} */
 let debugEnabled = false;

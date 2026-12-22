@@ -6,8 +6,8 @@
  * (which reset browser localStorage) do not wipe user preferences.
  */
 
-import { MODULE_ID, guardFeature, reportDegraded, logDebug } from "../guard.js";
-import { MIRRORED_CLIENT_SETTINGS } from "../config.js";
+import { guardFeature, reportDegraded, logDebug } from "../guard.js";
+import { MIRRORED_CLIENT_SETTINGS, MODULE_ID } from "../config.js";
 
 const FEATURE_ID = "client-settings";
 const FLAG_KEY = "clientSettings";

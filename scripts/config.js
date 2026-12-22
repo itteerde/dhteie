@@ -1,3 +1,5 @@
+export const MODULE_ID = "dhteie";
+
 /**
  * dhteie — Maintainer Configuration
  *

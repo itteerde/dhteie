@@ -9,8 +9,8 @@
  * Never mutates core or Foundryborne actor/system data.
  */
 
-import { MODULE_ID, guardFeature, reportDegraded, logDebug } from "../guard.js";
-import { TRACKED_RESOURCES } from "../config.js";
+import { guardFeature, reportDegraded, logDebug } from "../guard.js";
+import { MODULE_ID, TRACKED_RESOURCES } from "../config.js";
 
 const FEATURE_ID = "resource-tracker";
 const JOURNAL_NAME = "dhteie Resource Audit Log";

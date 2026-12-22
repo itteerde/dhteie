@@ -4,14 +4,12 @@
  */
 
 import {
-    MODULE_ID,
     registerFeature,
     guardFeature,
-    getDiagnostics,
-    setDebug,
 } from "./guard.js";
 import { initResourceTracker, checkResourceTracker } from "./features/resource-tracker.js";
 import { initClientSettings, checkClientSettings } from "./features/client-settings.js";
+import { publishAPI } from "./api.js";
 
 /**
  * List of module features.
@@ -40,13 +38,7 @@ const FEATURES = [
 ];
 
 Hooks.once("init", () => {
-    const mod = game.modules.get(MODULE_ID);
-    if (mod) {
-        mod.api = {
-            getDiagnostics,
-            setDebug,
-        };
-    }
+    publishAPI();
 
     for (const feature of FEATURES) {
         registerFeature(feature.id, feature.label);
