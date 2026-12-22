@@ -5,5 +5,5 @@
     "moduleResolution": "bundler",
     "checkJs": false
   },
-  "include": ["scripts/**/*.js"]
+  "include": ["scripts/**/*.js", "scripts/features/hook-spy.js"]
 }

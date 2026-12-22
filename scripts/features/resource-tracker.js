@@ -18,6 +18,7 @@ const TRACKED_ACTOR_TYPES = new Set(["character", "adversary", "environment"]);
 const CORRELATION_WINDOWS_MS = {
     dualityRoll: 45_000,
     adversaryRoll: 45_000,
+    abilityUse: 45_000,
     default: 4_000,
 };
 const DEFER_CORRELATION_MS = 150;
@@ -265,7 +266,8 @@ function attachHooks() {
             // inherit attribution from the attacker's recent dualityRoll / adversaryRoll.
             const prev = recentChatByActor.get(actorUuid);
             const hasRichSource = Boolean(source.item || source.action || title || label);
-            const isRollMessage = (t) => t === "dualityRoll" || t === "adversaryRoll";
+            const isRollMessage = (t) =>
+                t === "dualityRoll" || t === "adversaryRoll" || t === "abilityUse";
             if (hasRichSource || isRollMessage(entry.msgType)) {
                 lastFearTrigger = entry;
             }
@@ -534,13 +536,15 @@ function extractScrollingDelta(scrollingTextData, label) {
     return null;
 }
 
+const FRESH_MATCH_MS = 200;
+
 /**
  * Helper to resolve chat correlation, waiting briefly if the chat message
  * hasn't arrived yet (e.g., updateActor firing ~20-50ms before abilityUse).
  */
 function emitWithCorrelation(actor, ts, baseEntry) {
     const immediate = findCorrelatedChat(actor.uuid, ts);
-    if (immediate) {
+    if (immediate && Math.abs(ts - immediate.ts) <= FRESH_MATCH_MS) {
         emitResourceEntry({
             ...baseEntry,
             sourceUser: immediate.userName ?? "",
@@ -736,12 +740,24 @@ async function getOrCreateAuditJournal() {
     return journal;
 }
 
+/** @type {Promise<void>} Serializes audit journal writes so concurrent AoE updates don't clobber each other. */
+let journalWriteQueue = Promise.resolve();
+
+async function appendToAuditJournal(text, meta) {
+    journalWriteQueue = journalWriteQueue
+        .then(() => _appendToAuditJournalSerial(text, meta))
+        .catch((err) => {
+            console.error(`[${MODULE_ID} | ${FEATURE_ID}] Journal write failed.`, err);
+        });
+    return journalWriteQueue;
+}
+
 /**
  * Append a timestamped, data-tagged line to today's page in the audit journal.
  * @param {string} text
  * @param {Record<string, string | number>} meta
  */
-async function appendToAuditJournal(text, meta) {
+async function _appendToAuditJournalSerial(text, meta) {
     const journal = await getOrCreateAuditJournal();
     const today = new Date(meta.ts).toISOString().slice(0, 10);
     const timestamp = new Date(meta.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

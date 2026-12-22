@@ -1,0 +1,8 @@
+_id: dhteieCopySpy001
+_key: '!macros!dhteieCopySpy001'
+name: "Copy Spy Log"
+type: script
+img: icons/sundries/documents/document-writing-pink.webp
+scope: global
+command: |-
+  await game.modules.get("dhteie")?.api?.copySpyLog();

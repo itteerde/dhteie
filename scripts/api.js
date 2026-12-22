@@ -8,6 +8,9 @@ import {
     toggleSpy,
     resetSpyClock,
     isSpyActive,
+    getSpyLog,
+    clearSpyLog,
+    copySpyLog,
 } from "./features/hook-spy.js";
 
 /**
@@ -30,5 +33,8 @@ export function publishAPI() {
         toggleSpy,
         resetSpyClock,
         isSpyActive,
+        getSpyLog,
+        clearSpyLog,
+        copySpyLog,
     };
 }

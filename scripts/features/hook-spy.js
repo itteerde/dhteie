@@ -109,20 +109,6 @@ function resolveTargets(msg) {
 }
 
 /**
- * Safely serialize and log a spy payload without breaking core Foundry hooks.
- * @param {string} label - Log category label (e.g., "CHAT", "ACTOR").
- * @param {() => Record<string, unknown>} fn - Producer returning the log payload.
- * @returns {void}
- */
-function safeLog(label, fn) {
-    try {
-        console.log(`[${MODULE_ID}-spy ${label}]`, fn());
-    } catch (err) {
-        console.warn(`[${MODULE_ID}-spy ${label}] Failed to serialize event:`, err);
-    }
-}
-
-/**
  * Check whether the hook spy currently has active listeners registered.
  * @returns {boolean}
  */
@@ -318,4 +304,66 @@ export function toggleSpy(userConfig = {}) {
         return false;
     }
     return startSpy(userConfig);
+}
+
+/** @type {Array<{ category: string, [key: string]: unknown }>} */
+let spyLog = [];
+
+/**
+ * Safely serialize, store in memory, and log a spy payload.
+ * @param {string} label - Log category label (e.g., "CHAT", "ACTOR").
+ * @param {() => Record<string, unknown>} fn - Producer returning the log payload.
+ * @returns {void}
+ */
+function safeLog(label, fn) {
+    try {
+        const payload = fn();
+        spyLog.push({ category: label, ...payload });
+        console.log(`[${MODULE_ID}-spy ${label}]`, payload);
+    } catch (err) {
+        console.warn(`[${MODULE_ID}-spy ${label}] Failed to serialize event:`, err);
+    }
+}
+
+/**
+ * Return the collected spy entries in chronological order.
+ * @returns {Array<{ category: string, [key: string]: unknown }>}
+ */
+export function getSpyLog() {
+    return [...spyLog];
+}
+
+/**
+ * Clear all collected spy entries from memory.
+ * @returns {void}
+ */
+export function clearSpyLog() {
+    spyLog = [];
+    console.info(`=== ${MODULE_ID} spy log cleared ===`);
+}
+
+/**
+ * Copy all collected spy entries to the clipboard as formatted JSON.
+ * @returns {Promise<boolean>}
+ */
+export async function copySpyLog() {
+    const json = JSON.stringify(spyLog, null, 2);
+    try {
+        if (game.clipboard?.copyPlainText) {
+            await game.clipboard.copyPlainText(json);
+        } else if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(json);
+        } else {
+            console.log(json);
+            return false;
+        }
+        if (globalThis.ui?.notifications) {
+            ui.notifications.info(`${MODULE_ID}: Copied ${spyLog.length} spy event(s) to clipboard.`);
+        }
+        return true;
+    } catch (err) {
+        console.warn(`[${MODULE_ID}-spy] Clipboard copy failed; logging JSON instead.`, err);
+        console.log(json);
+        return false;
+    }
 }

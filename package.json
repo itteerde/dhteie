@@ -1,6 +1,6 @@
 {
   "name": "dhteie",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "private": true,
   "description": "Daggerheart Table Extensions (by) Itter, Erik — lightweight Foundry VTT v14+ module for Foundryborne.",
   "scripts": {
