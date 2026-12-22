@@ -19,6 +19,7 @@ const CORRELATION_WINDOWS_MS = {
     adversaryRoll: 45_000,
     default: 4_000,
 };
+const DEFER_CORRELATION_MS = 150;
 
 /** @type {Array<{ key: string, label: string, scope: string, dataPath: string }>} */
 let verifiedActorResources = [];
@@ -43,6 +44,9 @@ const recentChatByTarget = new Map();
 
 /** @type {object | null} Most recent dualityRoll entry (for correlating global Fear gains) */
 let lastDualityRoll = null;
+
+/** @type {object | null} Most recent chat entry that can explain a Fear gain or spend */
+let lastFearTrigger = null;
 
 /**
  * Register native Foundry world settings for this feature during `init`.
@@ -256,11 +260,14 @@ function attachHooks() {
             const prev = recentChatByActor.get(actorUuid);
             const hasRichSource = Boolean(source.item || source.action || title || label);
             const isRollMessage = (t) => t === "dualityRoll" || t === "adversaryRoll";
+            if (hasRichSource || isRollMessage(entry.msgType)) {
+                lastFearTrigger = entry;
+            }
 
             if (
                 !hasRichSource &&
                 isRollMessage(prev?.msgType) &&
-                ts - prev.ts <= (CORRELATION_WINDOWS_MS[prev.msgType] ?? CORRELATION_WINDOWS_MS.default)
+                Math.abs(ts - prev.ts) <= (CORRELATION_WINDOWS_MS[prev.msgType] ?? CORRELATION_WINDOWS_MS.default)
             ) {
                 entry = { ...prev, ts };
             } else {
@@ -304,7 +311,7 @@ function attachHooks() {
 
             const expanded = foundry.utils.expandObject(change);
             const ts = options?.modifiedTime ?? Date.now();
-            const correlated = findCorrelatedChat(actor.uuid, ts);
+            const userName = game.users.get(userId)?.name ?? "Unknown";
 
             for (const res of verifiedActorResources) {
                 if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
@@ -321,19 +328,14 @@ function attachHooks() {
 
                 if (typeof prevVal !== "number" || nextVal === prevVal) continue;
 
-                emitResourceEntry({
+                emitWithCorrelation(actor, ts, {
                     ts,
                     resource: res,
                     prevVal,
                     nextVal,
                     actor,
-                    userId: correlated?.userId ?? userId,
-                    userName: game.users.get(userId)?.name ?? "Unknown",
-                    sourceUser: correlated?.userName ?? "",
-                    sourceActor: correlated?.actorName ?? "",
-                    sourceItem: correlated?.itemId ?? "",
-                    sourceAction: correlated?.actionId ?? "",
-                    sourceLabel: formatSourceLabel(correlated),
+                    userId,
+                    userName,
                 });
             }
         });
@@ -349,7 +351,7 @@ function attachHooks() {
 
             const expanded = foundry.utils.expandObject(change);
             const ts = options?.modifiedTime ?? Date.now();
-            const correlated = findCorrelatedChat(actor.uuid, ts);
+            const userName = game.users.get(userId)?.name ?? "Unknown";
 
             for (const res of itemResources) {
                 if (item.type !== res.itemType) continue;
@@ -367,19 +369,14 @@ function attachHooks() {
 
                 if (typeof prevVal !== "number" || nextVal === prevVal) continue;
 
-                emitResourceEntry({
+                emitWithCorrelation(actor, ts, {
                     ts,
                     resource: res,
                     prevVal,
                     nextVal,
                     actor,
-                    userId: correlated?.userId ?? userId,
-                    userName: game.users.get(userId)?.name ?? "Unknown",
-                    sourceUser: correlated?.userName ?? "",
-                    sourceActor: correlated?.actorName ?? "",
-                    sourceItem: correlated?.itemId ?? "",
-                    sourceAction: correlated?.actionId ?? "",
-                    sourceLabel: formatSourceLabel(correlated),
+                    userId,
+                    userName,
                 });
             }
         });
@@ -406,11 +403,12 @@ function attachHooks() {
             const ts = Date.now();
             const isGain = nextVal > prevVal;
             const correlated =
-                isGain &&
-                    lastDualityRoll &&
-                    Math.abs(ts - lastDualityRoll.ts) <= 5000
+                (lastFearTrigger && Math.abs(ts - lastFearTrigger.ts) <= 5000
+                    ? lastFearTrigger
+                    : null) ??
+                (isGain && lastDualityRoll && Math.abs(ts - lastDualityRoll.ts) <= 5000
                     ? lastDualityRoll
-                    : null;
+                    : null);
 
             emitResourceEntry({
                 ts,
@@ -458,28 +456,57 @@ function attachHooks() {
             if (typeof prevVal !== "number" || nextVal === prevVal) return;
 
             const ts = options?.modifiedTime ?? Date.now();
-            const correlated = findCorrelatedChat(actor.uuid, ts);
             const resource = itemResources.find((r) => r.key === "armor") ?? {
                 key: "armor",
                 label: "Armor",
             };
 
-            emitResourceEntry({
+            emitWithCorrelation(actor, ts, {
                 ts,
                 resource,
                 prevVal,
                 nextVal,
                 actor,
-                userId: correlated?.userId ?? userId,
+                userId,
                 userName: game.users.get(userId)?.name ?? "Unknown",
-                sourceUser: correlated?.userName ?? "",
-                sourceActor: correlated?.actorName ?? "",
-                sourceItem: correlated?.itemId ?? "",
-                sourceAction: correlated?.actionId ?? "",
-                sourceLabel: formatSourceLabel(correlated) || effect.name,
+                sourceItem: parent?.documentName === "Item" ? parent.id : effect.id,
+                sourceLabel: effect.name,
             });
         });
     });
+}
+
+/**
+ * Helper to resolve chat correlation, waiting briefly if the chat message
+ * hasn't arrived yet (e.g., updateActor firing ~20-50ms before abilityUse).
+ */
+function emitWithCorrelation(actor, ts, baseEntry) {
+    const immediate = findCorrelatedChat(actor.uuid, ts);
+    if (immediate) {
+        emitResourceEntry({
+            ...baseEntry,
+            sourceUser: immediate.userName ?? "",
+            sourceActor: immediate.actorName ?? "",
+            sourceItem: immediate.itemId || baseEntry.sourceItem || "",
+            sourceAction: immediate.actionId ?? "",
+            sourceLabel: formatSourceLabel(immediate) || baseEntry.sourceLabel || "",
+        });
+        return;
+    }
+
+    setTimeout(() => {
+        guardFeature(FEATURE_ID, "deferredEmit", () => {
+            const delayed = findCorrelatedChat(actor.uuid, ts);
+            emitResourceEntry({
+                ...baseEntry,
+                sourceUser: delayed?.userName ?? "",
+                sourceActor: delayed?.actorName ?? "",
+                sourceItem: delayed?.itemId || baseEntry.sourceItem || "",
+                sourceAction: delayed?.actionId ?? "",
+                sourceLabel: formatSourceLabel(delayed) || baseEntry.sourceLabel || "",
+            });
+        });
+    }, DEFER_CORRELATION_MS);
 }
 
 /**
@@ -536,7 +563,7 @@ function formatSourceLabel(correlated) {
 }
 
 /**
- * Format text + data attributes and dispatch to Journal / Chat.
+- Format text + data attributes and dispatch to Journal / Chat.
  */
 function emitResourceEntry({
     ts,
@@ -556,17 +583,14 @@ function emitResourceEntry({
     const deltaStr = delta > 0 ? `+${delta}` : `${delta}`;
     const subject = actor ? `${actor.name}: ` : "";
 
-    let originPart = "";
-    if (sourceActor || sourceUser) {
-        const who =
-            sourceActor && sourceUser
-                ? `${sourceActor} (${sourceUser})`
-                : sourceActor || sourceUser;
-        originPart = ` | ${who}`;
-    }
+    const displayUser = sourceUser || userName;
+    const whoPart =
+        sourceActor && sourceActor !== actor?.name
+            ? `${displayUser} (${sourceActor})`
+            : displayUser;
 
     const sourcePart = sourceLabel ? ` — ${sourceLabel}` : "";
-    const text = `${subject}${resource.label} ${prevVal} → ${nextVal} (${deltaStr}) [by ${userName}${originPart}${sourcePart}]`;
+    const text = `${subject}${resource.label} ${prevVal} → ${nextVal} (${deltaStr}) [by ${whoPart}${sourcePart}]`;
 
     logDebug(FEATURE_ID, text);
 
