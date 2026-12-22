@@ -1,0 +1,18 @@
+_id: dhteieHookSpy001
+_key: '!macros!dhteieHookSpy001'
+name: "Toggle Hook Spy"
+type: script
+img: icons/tools/scribal/magnifying-glass.webp
+scope: global
+command: |-
+  // Edit these options to filter what gets logged to the console (F12):
+  const config = {
+    chat: true,
+    actor: true,
+    item: true,
+    effect: true,
+    fear: true,
+    contentPreviewLength: 250,
+  };
+
+  game.modules.get("dhteie")?.api?.toggleSpy(config);

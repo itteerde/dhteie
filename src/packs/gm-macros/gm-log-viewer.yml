@@ -8,7 +8,7 @@ command: |-
   // Edit these options to customize the viewer:
   const config = {
     maxEntries: 60,
-    width: 340,
+    width: 680,
     height: 400,
     includeFearInAll: true,
   };
