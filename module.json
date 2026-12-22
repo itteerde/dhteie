@@ -2,7 +2,7 @@
   "id": "dhteie",
   "title": "DH Extensions",
   "description": "Lightweight table adjustments, resource change tracking, client-settings persistence, and curated macro compendiums for Daggerheart / Foundryborne.",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "authors": [
     {
       "name": "Erik Itter"
