@@ -14,6 +14,7 @@ import { MODULE_ID, TRACKED_RESOURCES } from "../config.js";
 
 const FEATURE_ID = "resource-tracker";
 const JOURNAL_NAME = "dhteie Resource Audit Log";
+const TRACKED_ACTOR_TYPES = new Set(["character", "adversary", "environment"]);
 const CORRELATION_WINDOWS_MS = {
     dualityRoll: 45_000,
     adversaryRoll: 45_000,
@@ -30,12 +31,9 @@ let itemResources = [];
 /** @type {Array<{ key: string, label: string, scope: string, dataPath: string }>} */
 let verifiedGlobalResources = [];
 
-/** @type {Map<string, number>} Pre-update snapshots keyed by `${scope}:${docId}:${resourceKey}` */
-const pendingSnapshots = new Map();
-
 /**
  * Recent chat messages keyed by actor UUID (for correlating feature/action triggers).
- * @type {Map<string, { ts: number, userId: string, userName: string, itemId: string, actionId: string, title: string, label: string, msgType: string }>}
+ * @type {Map<string, { ts: number, userId: string, userName: string, actorName: string, itemId: string, actionId: string, title: string, label: string, msgType: string }>}
  */
 const recentChatByActor = new Map();
 
@@ -47,6 +45,15 @@ let lastDualityRoll = null;
 
 /** @type {object | null} Most recent chat entry that can explain a Fear gain or spend */
 let lastFearTrigger = null;
+
+/**
+ * True for actor types whose resource changes should be tracked.
+ * @param {Actor | null | undefined} actor
+ * @returns {boolean}
+ */
+function isTrackedActorType(actor) {
+    return actor?.documentName === "Actor" && TRACKED_ACTOR_TYPES.has(actor.type);
+}
 
 /**
  * Register native Foundry world settings for this feature during `init`.
@@ -170,17 +177,17 @@ export function checkResourceTracker() {
     return { ok: true };
 }
 
-/** @type {Map<string, number>} Last known values keyed by `${scope}:${docId}:${resourceKey}` */
+/** @type {Map<string, number>} Last known values keyed by `${scope}:${docUuidOrId}:${resourceKey}` */
 const lastKnownValues = new Map();
 
 function seedInitialValues() {
-    // Seed character actor resources
+    // Seed tracked world actor resources (characters, adversaries, environments)
     for (const actor of game.actors ?? []) {
-        if (actor.type !== "character") continue;
+        if (!isTrackedActorType(actor)) continue;
         for (const res of verifiedActorResources) {
             const val = foundry.utils.getProperty(actor, res.dataPath);
             if (typeof val === "number") {
-                lastKnownValues.set(`actor:${actor.id}:${res.key}`, val);
+                lastKnownValues.set(`actor:${actor.uuid}:${res.key}`, val);
             }
         }
         for (const item of actor.items ?? []) {
@@ -188,13 +195,13 @@ function seedInitialValues() {
                 if (item.type !== res.itemType) continue;
                 const val = foundry.utils.getProperty(item, res.dataPath);
                 if (typeof val === "number") {
-                    lastKnownValues.set(`item:${item.id}:${res.key}`, val);
+                    lastKnownValues.set(`item:${item.uuid}:${res.key}`, val);
                 }
             }
             for (const effect of item.effects ?? []) {
                 const armorChange = effect.system?.changes?.find((c) => c.type === "armor");
                 if (armorChange && typeof armorChange.value?.current === "number") {
-                    lastKnownValues.set(`effect:${effect.id}:armor`, armorChange.value.current);
+                    lastKnownValues.set(`effect:${effect.uuid}:armor`, armorChange.value.current);
                 }
             }
         }
@@ -235,8 +242,7 @@ function attachHooks() {
             const sourceActorDoc = fromUuidSync(actorUuid);
             // Resolve item name from the actor if the chat message didn't provide a title
             if (!title && source.item) {
-                const actor = sourceActorDoc;
-                title = actor?.items?.get(source.item)?.name ?? "";
+                title = sourceActorDoc?.items?.get(source.item)?.name ?? "";
             }
 
             // Build the entry for this message
@@ -256,7 +262,7 @@ function attachHooks() {
             }
 
             // If this is a damage-summary systemMessage with no rich source of its own,
-            // inherit attribution from the attacker's recent dualityRoll.
+            // inherit attribution from the attacker's recent dualityRoll / adversaryRoll.
             const prev = recentChatByActor.get(actorUuid);
             const hasRichSource = Boolean(source.item || source.action || title || label);
             const isRollMessage = (t) => t === "dualityRoll" || t === "adversaryRoll";
@@ -302,18 +308,19 @@ function attachHooks() {
         });
     });
 
-    // --- Actor-scoped resources (Hope, Stress, Focus) ---
+    // --- Actor-scoped resources (Hope, Stress, HP, Focus) ---
     Hooks.on("updateActor", (actor, change, options, userId) => {
         guardFeature(FEATURE_ID, "updateActor", () => {
             if (!isActiveGM()) return;
             if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
-            if (actor.type !== "character") return;
+            if (!isTrackedActorType(actor)) return;
 
             const expanded = foundry.utils.expandObject(change);
             const ts = options?.modifiedTime ?? Date.now();
             const userName = game.users.get(userId)?.name ?? "Unknown";
 
             for (const res of verifiedActorResources) {
+
                 if (!game.settings.get(MODULE_ID, `track_${res.key}`)) continue;
 
                 const changedVal = foundry.utils.getProperty(expanded, res.dataPath);
@@ -322,11 +329,21 @@ function attachHooks() {
                 const nextVal = foundry.utils.getProperty(actor, res.dataPath);
                 if (typeof nextVal !== "number") continue;
 
-                const cacheKey = `actor:${actor.id}:${res.key}`;
-                const prevVal = lastKnownValues.get(cacheKey);
+                const cacheKey = `actor:${actor.uuid}:${res.key}`;
+                let prevVal = lastKnownValues.get(cacheKey);
                 lastKnownValues.set(cacheKey, nextVal);
 
-                if (typeof prevVal !== "number" || nextVal === prevVal) continue;
+                if (typeof prevVal !== "number") {
+                    const deltaHint = extractScrollingDelta(options?.scrollingTextData, res.label);
+                    console.log("[dhteie-first-sight]", { label: res.label, deltaHint, nextVal });
+                    if (deltaHint !== null) {
+                        prevVal = nextVal - deltaHint;
+                    } else {
+                        continue; // First sight with no delta hint; seeded now for subsequent updates
+                    }
+                }
+
+                if (nextVal === prevVal) continue;
 
                 emitWithCorrelation(actor, ts, {
                     ts,
@@ -347,7 +364,7 @@ function attachHooks() {
             if (!isActiveGM()) return;
             if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
             const actor = item.parent;
-            if (actor?.documentName !== "Actor" || actor.type !== "character") return;
+            if (!isTrackedActorType(actor)) return;
 
             const expanded = foundry.utils.expandObject(change);
             const ts = options?.modifiedTime ?? Date.now();
@@ -363,11 +380,20 @@ function attachHooks() {
                 const nextVal = foundry.utils.getProperty(item, res.dataPath);
                 if (typeof nextVal !== "number") continue;
 
-                const cacheKey = `item:${item.id}:${res.key}`;
-                const prevVal = lastKnownValues.get(cacheKey);
+                const cacheKey = `item:${item.uuid}:${res.key}`;
+                let prevVal = lastKnownValues.get(cacheKey);
                 lastKnownValues.set(cacheKey, nextVal);
 
-                if (typeof prevVal !== "number" || nextVal === prevVal) continue;
+                if (typeof prevVal !== "number") {
+                    const deltaHint = extractScrollingDelta(options?.scrollingTextData, res.label);
+                    if (deltaHint !== null) {
+                        prevVal = nextVal - deltaHint;
+                    } else {
+                        continue;
+                    }
+                }
+
+                if (nextVal === prevVal) continue;
 
                 emitWithCorrelation(actor, ts, {
                     ts,
@@ -434,7 +460,7 @@ function attachHooks() {
             if (!game.settings.get(MODULE_ID, "enableResourceTracker")) return;
             if (!game.settings.get(MODULE_ID, "track_armor")) return;
 
-            // Resolve owning character actor: either directly on Actor, or Actor -> Item -> ActiveEffect
+            // Resolve owning tracked actor: either directly on Actor, or Actor -> Item -> ActiveEffect
             const parent = effect.parent;
             const actor =
                 parent?.documentName === "Actor"
@@ -443,23 +469,33 @@ function attachHooks() {
                         ? parent.parent
                         : null;
 
-            if (actor?.documentName !== "Actor" || actor.type !== "character") return;
+            if (!isTrackedActorType(actor)) return;
 
             const armorChange = change?.system?.changes?.find?.((c) => c.type === "armor");
             if (!armorChange || typeof armorChange.value?.current !== "number") return;
 
             const nextVal = armorChange.value.current;
-            const cacheKey = `effect:${effect.id}:armor`;
-            const prevVal = lastKnownValues.get(cacheKey);
+            const cacheKey = `effect:${effect.uuid}:armor`;
+            let prevVal = lastKnownValues.get(cacheKey);
             lastKnownValues.set(cacheKey, nextVal);
 
-            if (typeof prevVal !== "number" || nextVal === prevVal) return;
-
-            const ts = options?.modifiedTime ?? Date.now();
             const resource = itemResources.find((r) => r.key === "armor") ?? {
                 key: "armor",
                 label: "Armor",
             };
+
+            if (typeof prevVal !== "number") {
+                const deltaHint = extractScrollingDelta(options?.scrollingTextData, resource.label);
+                if (deltaHint !== null) {
+                    prevVal = nextVal - deltaHint;
+                } else {
+                    return;
+                }
+            }
+
+            if (nextVal === prevVal) return;
+
+            const ts = options?.modifiedTime ?? Date.now();
 
             emitWithCorrelation(actor, ts, {
                 ts,
@@ -474,6 +510,28 @@ function attachHooks() {
             });
         });
     });
+}
+
+/**
+ * Parse a numeric delta from Foundryborne's options.scrollingTextData
+ * (e.g. [{ text: "Stress +1" }] or [{ text: "Hit Points +1" }] -> 1)
+ * to recover prevVal on first sight.
+ * @param {Array<{ text?: string }> | undefined} scrollingTextData
+ * @param {string} label
+ * @returns {number | null}
+ */
+function extractScrollingDelta(scrollingTextData, label) {
+    if (!Array.isArray(scrollingTextData)) return null;
+    const aliases = label === "HP" ? ["HP", "Hit Points"] : [label];
+    for (const alias of aliases) {
+        const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(`^${escaped}\\s*([+-]\\d+)$`, "i");
+        for (const entry of scrollingTextData) {
+            const match = entry?.text?.trim().match(re);
+            if (match) return Number(match[1]);
+        }
+    }
+    return null;
 }
 
 /**
@@ -563,7 +621,7 @@ function formatSourceLabel(correlated) {
 }
 
 /**
-- Format text + data attributes and dispatch to Journal / Chat.
+ * Format text + data attributes and dispatch to Journal / Chat.
  */
 function emitResourceEntry({
     ts,

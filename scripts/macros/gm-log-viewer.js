@@ -7,7 +7,6 @@ const DEFAULT_GM_VIEWER_CONFIG = {
     maxEntries: 60,
     width: 340,
     height: 400,
-    includeFearInAll: true,
 };
 
 const { ApplicationV2 } = foundry.applications.api;
@@ -52,7 +51,7 @@ class DhteieGmLogViewer extends ApplicationV2 {
             },
         });
         this._config = config;
-        /** @type {string|null} null = All tracked, "__FEAR__" = global Fear, or actor UUID */
+        /** @type {string|null} null = All entries, "__FEAR__" = global Fear, or actor/token UUID */
         this._activeFilter = null;
         /** @type {Array<{event: string, id: number}>} */
         this._hooks = [];
@@ -75,6 +74,15 @@ class DhteieGmLogViewer extends ApplicationV2 {
             this._activeFilter = null;
         }
         this.render({ force: false });
+    }
+
+    async addTokens(tokens, label) {
+        const uuids = [...tokens].map((t) => t?.actor?.uuid).filter(Boolean);
+        if (!uuids.length) {
+            ui.notifications.warn(`${MODULE_ID}: No ${label} tokens with an actor.`);
+            return;
+        }
+        await this.setTrackedUuids([...this.trackedUuids, ...uuids]);
     }
 
     async _resolveActors(uuids) {
@@ -106,16 +114,22 @@ class DhteieGmLogViewer extends ApplicationV2 {
         return resolved;
     }
 
-    _readEntries(journal, allowedUuids) {
+    _readEntries(journal) {
         if (!journal) return [];
         const entries = [];
         const parser = new DOMParser();
+
+        const activeBaseId =
+            this._activeFilter && this._activeFilter.startsWith("Actor.")
+                ? this._activeFilter.slice("Actor.".length)
+                : null;
 
         for (const page of journal.pages) {
             if (page.type !== "text" || !page.text?.content) continue;
             const doc = parser.parseFromString(page.text.content, "text/html");
             for (const el of doc.querySelectorAll(".dhteie-log-entry")) {
                 const uuid = el.getAttribute("data-actor-uuid") || "";
+                const actorId = el.getAttribute("data-actor-id") || "";
                 const resource = el.getAttribute("data-resource") || "";
                 const isFear = resource.toLowerCase() === "fear" || !uuid;
 
@@ -123,11 +137,12 @@ class DhteieGmLogViewer extends ApplicationV2 {
                 if (this._activeFilter === "__FEAR__") {
                     include = isFear;
                 } else if (this._activeFilter) {
-                    include = uuid === this._activeFilter;
-                } else {
                     include =
-                        allowedUuids.has(uuid) ||
-                        (this._config.includeFearInAll && isFear);
+                        uuid === this._activeFilter ||
+                        (activeBaseId !== null && actorId === activeBaseId);
+                } else {
+                    // "All" shows everything in the audit journal
+                    include = true;
                 }
 
                 if (!include) continue;
@@ -147,7 +162,7 @@ class DhteieGmLogViewer extends ApplicationV2 {
         const uuids = this.trackedUuids;
         const actors = await this._resolveActors(uuids);
         const journal = getAuditJournal();
-        const entries = this._readEntries(journal, new Set(uuids));
+        const entries = this._readEntries(journal);
         return { actors, journalFound: !!journal, entries };
     }
 
@@ -182,13 +197,11 @@ class DhteieGmLogViewer extends ApplicationV2 {
             return btn;
         };
 
-        // "All" filter pill
+        // "All" filter pill (everything in the journal)
         bar.appendChild(
             makeChip(
                 "All",
-                this._config.includeFearInAll
-                    ? "Show running log for all tracked actors + Fear"
-                    : "Show running log for all tracked actors",
+                "Show all logged resource changes",
                 this._activeFilter === null,
                 () => {
                     this._activeFilter = null;
@@ -208,6 +221,25 @@ class DhteieGmLogViewer extends ApplicationV2 {
                         this._activeFilter === "__FEAR__" ? null : "__FEAR__";
                     this.render({ force: false });
                 }
+            )
+        );
+
+        // Add selected / targeted tokens
+        bar.appendChild(
+            makeChip(
+                "+ Sel",
+                "Add currently selected canvas token(s) to filter strip",
+                false,
+                () => this.addTokens(canvas.tokens?.controlled ?? [], "selected")
+            )
+        );
+
+        bar.appendChild(
+            makeChip(
+                "+ Tgt",
+                "Add currently targeted token(s) to filter strip",
+                false,
+                () => this.addTokens(game.user?.targets ?? [], "targeted")
             )
         );
 
@@ -249,14 +281,6 @@ class DhteieGmLogViewer extends ApplicationV2 {
             });
 
             bar.appendChild(wrap);
-        }
-
-        if (!context.actors.length) {
-            const hint = document.createElement("span");
-            hint.textContent = "Drop actors here";
-            hint.style.cssText =
-                "font-size:11px; opacity:0.65; margin-left:4px;";
-            bar.appendChild(hint);
         }
 
         root.appendChild(bar);
