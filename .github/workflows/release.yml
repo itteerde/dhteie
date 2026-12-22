@@ -27,7 +27,7 @@ jobs:
         run: npm run packs:pack
 
       - name: Package module ZIP
-        run: zip -r dhteie.zip module.json scripts/ packs/ README.md
+        run: zip -r dhteie.zip module.json scripts/ packs/ sounds/ icons/ README.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

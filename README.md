@@ -141,6 +141,11 @@ npm run packs:unpack:player
 npm run packs:unpack:gm
 ```
 
+Generate IDs for new entries with
+```txt
+node -e 'const c="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"; console.log(Array.from({length:16},()=>c[Math.floor(Math.random()*c.length)]).join(""))'
+```
+
 ### Releasing
 Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pushing a version tag compiles the packs, builds `dhteie.zip`, and uploads both `dhteie.zip` and `module.json` to the GitHub Release.
 
@@ -150,3 +155,23 @@ Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pus
    git tag v0.0.1
    git push origin v0.0.1
    ```
+
+To test locally
+```js
+(async () => {
+  const mod = game.modules.get("dhteie");
+  console.log("API:", Object.keys(mod?.api ?? {}));
+  console.log("Diagnostics:", mod?.api?.getDiagnostics?.());
+
+  for (const name of ["player-macros", "gm-macros"]) {
+    const pack = game.packs.get(`dhteie.${name}`);
+    const docs = pack ? await pack.getDocuments() : [];
+    console.log(name, { exists: !!pack, count: docs.length, names: docs.map(d => d.name) });
+  }
+})();
+```
+
+To build locally
+```txt
+npm run release:local
+```

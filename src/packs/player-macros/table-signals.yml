@@ -1,0 +1,8 @@
+_id: Jz9OKfgrbBvSs8JS
+_key: '!macros!cvrJbQ5b37fmQJum'
+name: "Table Signals"
+type: script
+scope: global
+img: icons/sundries/gaming/playing-cards.webp
+command: |
+  game.modules.get("dhteie")?.api?.openTableSignals();
