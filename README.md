@@ -175,3 +175,4 @@ To build locally
 ```txt
 npm run release:local
 ```
+creates the zip that can directly used locally to replace the module for testing etc (should work for Windows and Linux).

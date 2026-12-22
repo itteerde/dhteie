@@ -16,9 +16,9 @@ const FEATURE_ID = "resource-tracker";
 const JOURNAL_NAME = "dhteie Resource Audit Log";
 const TRACKED_ACTOR_TYPES = new Set(["character", "adversary", "environment"]);
 const CORRELATION_WINDOWS_MS = {
-    dualityRoll: 45_000,
-    adversaryRoll: 45_000,
-    abilityUse: 45_000,
+    dualityRoll: 180_000,
+    adversaryRoll: 180_000,
+    abilityUse: 60_000,
     default: 4_000,
 };
 const DEFER_CORRELATION_MS = 150;
@@ -588,27 +588,45 @@ function extractActionLabels(html) {
     }
 }
 
+const isSaveOrReactionRoll = (entry) =>
+    entry?.title === "Reaction Roll" ||
+    entry?.title === "Agility Roll" ||
+    entry?.title === "Strength Roll" ||
+    entry?.title === "Finesse Roll" ||
+    entry?.title === "Instinct Roll" ||
+    entry?.title === "Presence Roll" ||
+    entry?.title === "Knowledge Roll";
+
 /**
  * Find a recent chat message for this actor (as attacker OR as target)
  * using a type-aware correlation window.
+ * Prefers a non-save target hit (e.g., Fireball damage-summary) over the
+ * target's own Reaction/Trait save roll.
  * @param {string} actorUuid
  * @param {number} ts
  */
 function findCorrelatedChat(actorUuid, ts) {
-    const candidates = [
-        recentChatByActor.get(actorUuid),
-        recentChatByTarget.get(actorUuid),
-    ].filter(Boolean);
+    const asActor = recentChatByActor.get(actorUuid);
+    const asTarget = recentChatByTarget.get(actorUuid);
 
-    let best = null;
-    for (const entry of candidates) {
+    const inWindow = (entry) => {
+        if (!entry) return false;
         const windowMs =
             CORRELATION_WINDOWS_MS[entry.msgType] ?? CORRELATION_WINDOWS_MS.default;
-        if (Math.abs(ts - entry.ts) <= windowMs) {
-            if (!best || entry.ts > best.ts) best = entry;
-        }
+        return Math.abs(ts - entry.ts) <= windowMs;
+    };
+
+    const validActor = inWindow(asActor) ? asActor : null;
+    const validTarget = inWindow(asTarget) ? asTarget : null;
+
+    if (validTarget && validActor && isSaveOrReactionRoll(validActor)) {
+        return validTarget;
     }
-    return best;
+
+    if (validActor && validTarget) {
+        return validTarget.ts >= validActor.ts ? validTarget : validActor;
+    }
+    return validTarget ?? validActor ?? null;
 }
 
 /**
